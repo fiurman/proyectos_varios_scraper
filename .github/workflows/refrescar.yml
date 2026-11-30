@@ -34,6 +34,10 @@ jobs:
     # El refresco tarda unas dos horas. El tope por defecto son 6, pero se
     # deja explicito: si algo se cuelga, que muera y no se coma la cuota.
     timeout-minutes: 180
+    # Para bajar el log de la corrida anterior y comparar contra ese.
+    permissions:
+      contents: read
+      actions: read
 
     # Postgres corriendo al lado, en el mismo runner.
     #
@@ -69,23 +73,6 @@ jobs:
       R2_PUBLIC_BASE: ${{ secrets.R2_PUBLIC_BASE }}
 
     steps:
-      # Primero de todo, antes incluso de bajar el codigo: es la unica señal de
-      # que la tarea se disparo. Sin esto, dos horas de silencio son iguales a
-      # que el cron no haya corrido, y de eso uno se entera al dia siguiente.
-      - name: Avisar que arranco
-        env:
-          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TG_CHAT: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: |
-          [ -n "$TG_TOKEN" ] || exit 0
-          CORRIDA="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-          TEXTO="$(printf '🛒 precios_varios: arranco el refresco (%s). Suele tardar unas 2 horas.\n\nVer: %s' \
-                    "$(TZ=America/Argentina/Buenos_Aires date '+%H:%M')" "$CORRIDA")"
-          curl -sS -m 20 -o /dev/null \
-            -d "chat_id=$TG_CHAT" \
-            --data-urlencode "text=$TEXTO" \
-            "https://api.telegram.org/bot$TG_TOKEN/sendMessage"
-
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
@@ -137,33 +124,6 @@ jobs:
           set -o pipefail
           npm run refrescar 2>&1 | tee salida.log
 
-      # Se manda igual haya salido bien o mal: un aviso que no llega no se
-      # distingue de uno que se rompio en silencio.
-      - name: Avisar por Telegram
-        if: always()
-        env:
-          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TG_CHAT: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: |
-          [ -n "$TG_TOKEN" ] || exit 0
-          if [ "${{ steps.refresco.outcome }}" = "success" ]; then
-            ICONO="✅"; TITULO="catalogo actualizado"
-          else
-            ICONO="❌"; TITULO="el refresco fallo"
-          fi
-          # Las lineas de resultado de cada cadena tienen la forma
-          # "[hh:mm:ss] clave: N productos". Se reconocen por la forma y no por
-          # el nombre, asi una cadena nueva aparece sola.
-          RESUMEN="$(grep -E '^\[[0-9:]+\] ([a-z_]+: ([0-9]|FALLO)|Listo|Error)' salida.log | tail -8)"
-          CORRIDA="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-          # printf y no comillas con saltos adentro: un salto de linea a la
-          # izquierda del todo cierra el bloque y rompe el YAML entero.
-          TEXTO="$(printf '%s precios_varios: %s\n\n%s\n\nVer: %s' "$ICONO" "$TITULO" "$RESUMEN" "$CORRIDA")"
-          curl -sS -m 20 -o /dev/null \
-            -d "chat_id=$TG_CHAT" \
-            --data-urlencode "text=$TEXTO" \
-            "https://api.telegram.org/bot$TG_TOKEN/sendMessage"
-
       # El segundo respaldo del dia. El primero lo hace `refrescar` apenas
       # termina el scrapeo, que es lo caro; este agrega el enriquecimiento
       # (promociones, repechaje, matches) y pisa al anterior.
@@ -184,3 +144,48 @@ jobs:
           name: log-${{ github.run_id }}
           path: salida.log
           retention-days: 14
+
+      # El log de la ultima corrida que salio bien, para ver si alguna cadena
+      # trajo bastante menos que la vez anterior. Si no se puede bajar, se
+      # revisa igual sin esa comparacion.
+      - name: Traer el log anterior
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ID="$(gh run list -R "$GITHUB_REPOSITORY" --workflow refrescar.yml --status success \
+                  --limit 1 --json databaseId -q '.[0].databaseId')"
+          [ -n "$ID" ] || exit 0
+          gh run download "$ID" -R "$GITHUB_REPOSITORY" -n "log-$ID" -D anterior
+
+      # Solo avisa si algo fallo o salio raro: una corrida normal no manda
+      # nada. Va ultimo para cubrir tambien el respaldo y el log. Que cuenta
+      # como raro esta en scripts/revisar-corrida.sh.
+      - name: Avisar por Telegram si hay algo
+        if: always()
+        env:
+          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TG_CHAT: ${{ secrets.TELEGRAM_CHAT_ID }}
+          ESTADO: ${{ job.status }}
+        run: |
+          [ -n "$TG_TOKEN" ] || exit 0
+          touch salida.log
+          # Con "|| true": si el checkout fallo no hay script, y el aviso de error
+          # tiene que salir igual.
+          RARO="$(bash scripts/revisar-corrida.sh salida.log anterior/salida.log 2>/dev/null || true)"
+          if [ "$ESTADO" != "success" ]; then
+            ICONO="❌"; TITULO="el refresco fallo"
+          elif [ -n "$RARO" ]; then
+            ICONO="⚠️"; TITULO="el catalogo se actualizo, pero algo salio raro"
+          else
+            exit 0
+          fi
+          CORRIDA="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          # printf y no comillas con saltos adentro: un salto de linea a la
+          # izquierda del todo cierra el bloque y rompe el YAML entero.
+          TEXTO="$(printf '%s precios_varios: %s\n\n%s\n\nVer: %s' "$ICONO" "$TITULO" "$RARO" "$CORRIDA")"
+          curl -sS -m 20 -o /dev/null \
+            -d "chat_id=$TG_CHAT" \
+            --data-urlencode "text=$TEXTO" \
+            "https://api.telegram.org/bot$TG_TOKEN/sendMessage"
