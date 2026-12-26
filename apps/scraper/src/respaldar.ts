@@ -1,13 +1,13 @@
 import '@precios/db/env';
 import { spawn } from 'node:child_process';
-import { createReadStream } from 'node:fs';
 import { stat, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { createWriteStream } from 'node:fs';
 import { pipeline } from 'node:stream/promises';
 import type { Readable } from 'node:stream';
-import { S3Client, PutObjectCommand, GetObjectCommand, ListObjectsV2Command, DeleteObjectsCommand } from '@aws-sdk/client-s3';
+import { S3Client, GetObjectCommand, ListObjectsV2Command, DeleteObjectsCommand } from '@aws-sdk/client-s3';
+import { subirArchivo } from './subir.js';
 
 /** Copia la base a R2, al lado del snapshot.
  *
@@ -147,15 +147,13 @@ async function main(): Promise<void> {
   });
 
   const clave = `${cfg.prefijo}/respaldos/${nombre}`;
-  await s3.send(new PutObjectCommand({
+  await subirArchivo(s3, local, {
     Bucket: cfg.bucket,
     Key: clave,
-    Body: createReadStream(local),
-    ContentLength: size,
     ContentType: 'application/octet-stream',
     // Un respaldo no lo pide nadie desde la app: no tiene por que cachearse.
     CacheControl: 'no-store',
-  }));
+  });
   console.log(`  subido a ${clave}`);
   await unlink(local).catch(() => {});
 
